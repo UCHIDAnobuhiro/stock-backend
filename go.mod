@@ -5,7 +5,7 @@ go 1.27.4
 require (
 	cloud.google.com/go/cloudsqlconn v1.27.1
 	cloud.google.com/go/vision/v2 v2.17.1
-	github.com/alicebob/miniredis/v2 v2.40.0
+	github.com/alicebob/miniredis/v2 v2.41.0
 	github.com/getkin/kin-openapi v0.153.0
 	github.com/go-chi/chi/v5 v5.5.0
 	github.com/go-chi/cors v1.2.2
