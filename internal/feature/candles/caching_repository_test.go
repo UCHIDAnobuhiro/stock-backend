@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json/v2"
 	"errors"
+	"fmt"
 	"testing"
 	"time"
 
@@ -769,6 +770,166 @@ func TestCachingCandleRepository_UpsertBatch_DeduplicatesDel(t *testing.T) {
 	}
 	if err := mock.ExpectationsWereMet(); err != nil {
 		t.Errorf("unfulfilled mock expectations: %v", err)
+	}
+}
+
+// TestCachingCandleRepository_ReinvalidateAll_RemovesStaleCacheAfterRace は、
+// UpsertBatchのDEL後に競合したFindが古いデータをSetNXしても、
+// ReinvalidateAllでその古いキャッシュが削除されることを検証します。
+func TestCachingCandleRepository_ReinvalidateAll_RemovesStaleCacheAfterRace(t *testing.T) {
+	t.Parallel()
+
+	mr := miniredis.RunT(t)
+	rdb := redis.NewClient(&redis.Options{Addr: mr.Addr()})
+	defer func() { _ = rdb.Close() }()
+
+	inner := &mockReadWriteRepository{
+		upsertBatchFn: func(ctx context.Context, candles []Candle) error { return nil },
+	}
+	repo := NewCachingRepository(rdb, 5*time.Minute, inner, "candles")
+	ctx := context.Background()
+
+	if err := repo.UpsertBatch(ctx, []Candle{
+		{SymbolCode: "AAPL", Interval: "1day"},
+		{SymbolCode: "MSFT", Interval: "1week"},
+	}); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	// 一回目のDEL後に、コミット前のDBを読んだFindが古いデータを書き戻した状況を再現する。
+	staleKeys := []string{testLatestCacheKey, "candles:MSFT:1week"}
+	for _, key := range staleKeys {
+		if err := mr.Set(key, "stale"); err != nil {
+			t.Fatalf("failed to seed stale cache: %v", err)
+		}
+	}
+	// 取り込み対象外のキーは削除されないこと
+	const untouchedKey = "candles:GOOG:1day"
+	if err := mr.Set(untouchedKey, "keep"); err != nil {
+		t.Fatalf("failed to seed cache: %v", err)
+	}
+
+	if err := repo.ReinvalidateAll(ctx); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	for _, key := range staleKeys {
+		if mr.Exists(key) {
+			t.Errorf("expected stale cache %q to be removed", key)
+		}
+	}
+	if !mr.Exists(untouchedKey) {
+		t.Errorf("expected cache %q not touched by ingest to remain", untouchedKey)
+	}
+	if got := repo.invalidatedKeySnapshot(); len(got) != 0 {
+		t.Errorf("expected recorded keys to be cleared after success, got %v", got)
+	}
+}
+
+// TestCachingCandleRepository_ReinvalidateAll_RecordsKeyEvenIfFirstDelFails は
+// 一回目のDELが失敗したキーも、二回目の削除対象として記録されることを検証します。
+func TestCachingCandleRepository_ReinvalidateAll_RecordsKeyEvenIfFirstDelFails(t *testing.T) {
+	t.Parallel()
+
+	rdb, mock := redismock.NewClientMock()
+	defer func() { _ = rdb.Close() }()
+
+	inner := &mockReadWriteRepository{
+		upsertBatchFn: func(ctx context.Context, candles []Candle) error { return nil },
+	}
+	repo := NewCachingRepository(rdb, 5*time.Minute, inner, "candles")
+
+	mock.ExpectDel(testLatestCacheKey).SetErr(errors.New("redis unavailable"))
+	mock.ExpectDel(testLatestCacheKey).SetVal(1)
+
+	if err := repo.UpsertBatch(context.Background(), []Candle{{SymbolCode: "AAPL", Interval: "1day"}}); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if err := repo.ReinvalidateAll(context.Background()); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Errorf("unfulfilled mock expectations: %v", err)
+	}
+}
+
+// TestCachingCandleRepository_ReinvalidateAll_ErrorKeepsKeysForRetry は
+// 二回目のDELが失敗した場合にエラーを返し、キーを記録に残してリトライできることを検証します。
+func TestCachingCandleRepository_ReinvalidateAll_ErrorKeepsKeysForRetry(t *testing.T) {
+	t.Parallel()
+
+	rdb, mock := redismock.NewClientMock()
+	defer func() { _ = rdb.Close() }()
+
+	inner := &mockReadWriteRepository{
+		upsertBatchFn: func(ctx context.Context, candles []Candle) error { return nil },
+	}
+	repo := NewCachingRepository(rdb, 5*time.Minute, inner, "candles")
+
+	redisErr := errors.New("redis unavailable")
+	mock.ExpectDel(testLatestCacheKey).SetVal(1)
+	mock.ExpectDel(testLatestCacheKey).SetErr(redisErr)
+	mock.ExpectDel(testLatestCacheKey).SetVal(0)
+
+	ctx := context.Background()
+	if err := repo.UpsertBatch(ctx, []Candle{{SymbolCode: "AAPL", Interval: "1day"}}); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if err := repo.ReinvalidateAll(ctx); !errors.Is(err, redisErr) {
+		t.Fatalf("expected error %v, got %v", redisErr, err)
+	}
+	if err := repo.ReinvalidateAll(ctx); err != nil {
+		t.Fatalf("expected retry to succeed, got %v", err)
+	}
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Errorf("unfulfilled mock expectations: %v", err)
+	}
+}
+
+// TestCachingCandleRepository_ReinvalidateAll_ChunksKeys は記録キー数が
+// reinvalidateChunkSize を超える場合にDELを分割して全キーを削除することを検証します。
+func TestCachingCandleRepository_ReinvalidateAll_ChunksKeys(t *testing.T) {
+	t.Parallel()
+
+	mr := miniredis.RunT(t)
+	rdb := redis.NewClient(&redis.Options{Addr: mr.Addr()})
+	defer func() { _ = rdb.Close() }()
+
+	inner := &mockReadWriteRepository{
+		upsertBatchFn: func(ctx context.Context, candles []Candle) error { return nil },
+	}
+	repo := NewCachingRepository(rdb, 5*time.Minute, inner, "candles")
+	ctx := context.Background()
+
+	n := reinvalidateChunkSize*2 + 1
+	input := make([]Candle, 0, n)
+	for i := range n {
+		input = append(input, Candle{SymbolCode: fmt.Sprintf("SYM%04d", i), Interval: "1day"})
+	}
+	if err := repo.UpsertBatch(ctx, input); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	for _, c := range input {
+		if err := mr.Set(repo.cacheKey(c.SymbolCode, c.Interval), "stale"); err != nil {
+			t.Fatalf("failed to seed stale cache: %v", err)
+		}
+	}
+
+	if err := repo.ReinvalidateAll(ctx); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if got := len(mr.Keys()); got != 0 {
+		t.Errorf("expected all %d keys to be removed, %d remain", n, got)
+	}
+}
+
+// TestCachingCandleRepository_ReinvalidateAll_NilRedis はRedisが未設定の場合に何もせず成功することを検証します。
+func TestCachingCandleRepository_ReinvalidateAll_NilRedis(t *testing.T) {
+	t.Parallel()
+
+	repo := NewCachingRepository(nil, 5*time.Minute, &mockReadWriteRepository{}, "candles")
+	if err := repo.ReinvalidateAll(context.Background()); err != nil {
+		t.Fatalf("unexpected error: %v", err)
 	}
 }
 
