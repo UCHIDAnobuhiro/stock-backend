@@ -1,0 +1,40 @@
+# main へのマージ内容（Conventional Commits）からリリース PR を作成・更新し、
+# リリース PR のマージ時に Git タグと GitHub Release を作成する。
+#
+# GITHUB_TOKEN で作った PR では他のワークフロー（CI）が起動しないため、
+# 専用 GitHub App の短命インストールトークンで PR を作成する。
+# App の秘密鍵は main ブランチ限定の Environment「release」にのみ保存する。
+name: Release Please
+
+on:
+  push:
+    branches: [main]
+
+# GITHUB_TOKEN は使わないため全権限を外す（操作は App トークンで行う）
+permissions: {}
+
+concurrency:
+  group: release-please
+  cancel-in-progress: false
+
+jobs:
+  release-please:
+    runs-on: ubuntu-latest
+    environment: release
+    steps:
+      - name: Create GitHub App token
+        id: app-token
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ vars.RELEASE_APP_CLIENT_ID }}
+          private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+          # App に付与した権限のうち、リリースに必要な分だけをトークンに載せる
+          permission-contents: write
+          permission-pull-requests: write
+
+      - name: Run release-please
+        uses: googleapis/release-please-action@45996ed1f6d02564a971a2fa1b5860e934307cf7 # v5.0.0
+        with:
+          token: ${{ steps.app-token.outputs.token }}
+          config-file: release-please-config.json
+          manifest-file: .release-please-manifest.json

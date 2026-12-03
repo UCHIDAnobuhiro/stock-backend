@@ -1,0 +1,24 @@
+{
+  "$schema": "https://raw.githubusercontent.com/googleapis/release-please/main/schemas/config.json",
+  "bootstrap-sha": "ede0a462b5e990a5a4e0fa7ccd12b317105476c6",
+  "packages": {
+    ".": {
+      "release-type": "go",
+      "bump-minor-pre-major": true,
+      "bump-patch-for-minor-pre-major": false,
+      "include-component-in-tag": false,
+      "changelog-sections": [
+        { "type": "feat", "section": "新機能" },
+        { "type": "fix", "section": "バグ修正" },
+        { "type": "perf", "section": "パフォーマンス改善" },
+        { "type": "revert", "section": "取り消し" },
+        { "type": "refactor", "section": "リファクタリング", "hidden": true },
+        { "type": "docs", "section": "ドキュメント", "hidden": true },
+        { "type": "test", "section": "テスト", "hidden": true },
+        { "type": "build", "section": "ビルド・依存関係", "hidden": true },
+        { "type": "ci", "section": "CI/CD", "hidden": true },
+        { "type": "chore", "section": "その他", "hidden": true }
+      ]
+    }
+  }
+}
