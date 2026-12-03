@@ -119,6 +119,13 @@ sequenceDiagram
     end
 
     Usecase-->>Main: IngestResult{Total, Succeeded, Failed}
+
+    Note over Main: 2秒待機（成否・panicにかかわらずdeferで実行）
+    Main->>Cache: ReinvalidateAll()
+    alt Redis Available
+        Cache->>Redis: DEL 記録済みの全キー（500件ずつ）
+        Note over Cache,Redis: 遅延二重削除
+    end
 ```
 
 **集計ロジックのポイント**:
@@ -591,6 +598,14 @@ go test -tags=integration -run '^TestIntegration' ./internal/feature/candles/...
    - 再構築は行わず、次回Findのcache-miss経路に委ねる（ingestバッチとAPIサーバーは別インスタンスで動作するため、
      UpsertBatch直後にウォームアップすると、他インスタンスのFindが読んだ古いDBデータで上書きされる競合が
      起こり得る。「書くのは読み手だけ、消すのは書き手だけ」の原則により、この競合を回避している）
+   - 削除対象にしたキーは、DELの成否にかかわらず `CachingRepository` 内に記録する
+
+3. **遅延二重削除（ReinvalidateAll）**
+   - 一回目のDELだけでは、DBコミット前に古いデータを読んだFindが、DEL後にそのデータを `SET NX` する競合を防げない
+     （DEL時点でキーが無いため `SET NX` が成功し、TTLまで古いキャッシュが残る）
+   - candlesバッチは取り込み完了後に2秒待ってから `ReinvalidateAll` を呼び、記録したキーを500件ずつまとめて再削除する
+   - 取り込みのタイムアウト・エラー・panic時も `defer` で実行する。独立した10秒タイムアウトのctxを使う
+   - 二回目の削除に失敗しても警告ログのみで、バッチの終了コードには影響しない
 
 ### グレースフルデグレード
 

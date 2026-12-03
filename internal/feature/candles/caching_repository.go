@@ -4,9 +4,13 @@ import (
 	"bytes"
 	"context"
 	"encoding/json/v2"
+	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
+	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/redis/go-redis/v9"
@@ -20,6 +24,10 @@ const (
 	// latestCacheVersion は最新足キャッシュのJSON形式バージョンです。
 	// 旧形式のJSON配列と区別し、旧revisionが200件を全件キャッシュと誤認することを防ぎます。
 	latestCacheVersion = 2
+
+	// reinvalidateChunkSize は ReinvalidateAll が1回のDELコマンドで削除するキーの最大数です。
+	// キー数が増えても1コマンドが巨大化してRedisをブロックしないよう分割します。
+	reinvalidateChunkSize = 500
 )
 
 // latestCacheEntry は最新足キャッシュの保存形式です。
@@ -49,6 +57,12 @@ type CachingRepository struct {
 	rdb       *redis.Client
 	ttl       time.Duration
 	namespace string
+
+	// mu は invalidatedKeys を保護します。
+	mu sync.Mutex
+	// invalidatedKeys は UpsertBatch で削除対象にしたキャッシュキーの集合です。
+	// ReinvalidateAll で遅延二重削除を行うために記録します。
+	invalidatedKeys map[string]struct{}
 }
 
 // NewCachingRepository はRepositoryにRedisキャッシュを追加するデコレータを生成します。
@@ -65,6 +79,8 @@ func NewCachingRepository(rdb *redis.Client, ttl time.Duration, inner readWriteR
 		rdb:       rdb,
 		ttl:       ttl,
 		namespace: namespace,
+
+		invalidatedKeys: make(map[string]struct{}),
 	}
 }
 
@@ -96,9 +112,11 @@ func (c *CachingRepository) UpsertBatch(ctx context.Context, candles []Candle) e
 		seen[symbolInterval{cd.SymbolCode, cd.Interval}] = struct{}{}
 	}
 
-	// 各 symbol+interval のキャッシュを削除するのみ（再構築は次回Findに委ねる）
+	// 各 symbol+interval のキャッシュを削除するのみ（再構築は次回Findに委ねる）。
+	// DELの成否にかかわらずキーを記録し、ReinvalidateAll での二回目の削除対象にする。
 	for si := range seen {
 		key := c.cacheKey(si.symbol, si.interval)
+		c.recordInvalidatedKey(key)
 		if err := c.rdb.Del(ctx, key).Err(); err != nil {
 			slog.WarnContext(ctx, "failed to invalidate candle cache",
 				"symbol", si.symbol,
@@ -108,6 +126,32 @@ func (c *CachingRepository) UpsertBatch(ctx context.Context, candles []Candle) e
 		}
 	}
 	return nil
+}
+
+// ReinvalidateAll は UpsertBatch で削除したキャッシュキーをまとめてもう一度削除します（遅延二重削除）。
+//
+// UpsertBatch のDELだけでは、DBコミット前に古いデータを読んだ他インスタンスのFindが、
+// DEL後にそのデータをSetNXしてしまう競合を防げない（キーが無いのでSetNXが成功する）。
+// 呼び出し側（ingestバッチ）は取り込み完了後、Findの読み取り〜書き込みに十分な時間を
+// 置いてから本メソッドを呼び、競合で入り込んだ古いキャッシュを除去する。
+//
+// 削除に成功したキーは記録から外し、失敗したキーは記録に残す（再度呼べばリトライになる）。
+// Redisが未設定の場合は何もしません。
+func (c *CachingRepository) ReinvalidateAll(ctx context.Context) error {
+	if c.rdb == nil {
+		return nil
+	}
+
+	keys := c.invalidatedKeySnapshot()
+	var errs []error
+	for chunk := range slices.Chunk(keys, reinvalidateChunkSize) {
+		if err := c.rdb.Del(ctx, chunk...).Err(); err != nil {
+			errs = append(errs, fmt.Errorf("reinvalidate %d candle cache keys: %w", len(chunk), err))
+			continue
+		}
+		c.forgetInvalidatedKeys(chunk)
+	}
+	return errors.Join(errs...)
 }
 
 // Find はローソク足データを取得します。outputsizeがlatestCacheSize以下ならキャッシュを確認し、
@@ -213,6 +257,30 @@ func sliceCandles(all []Candle, outputsize int) []Candle {
 		return all
 	}
 	return all[:outputsize]
+}
+
+// recordInvalidatedKey は削除対象にしたキャッシュキーを記録します。
+func (c *CachingRepository) recordInvalidatedKey(key string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.invalidatedKeys[key] = struct{}{}
+}
+
+// invalidatedKeySnapshot は記録済みキャッシュキーをソート済みスライスで返します。
+// Redisへの通信中にロックを保持しないよう、コピーを返します。
+func (c *CachingRepository) invalidatedKeySnapshot() []string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return slices.Sorted(maps.Keys(c.invalidatedKeys))
+}
+
+// forgetInvalidatedKeys は削除に成功したキャッシュキーを記録から外します。
+func (c *CachingRepository) forgetInvalidatedKeys(keys []string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for _, key := range keys {
+		delete(c.invalidatedKeys, key)
+	}
 }
 
 // cacheKey はキャッシュキーを生成します。
