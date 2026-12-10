@@ -297,23 +297,20 @@ go test -tags=e2e -run '^TestE2E' -v -race ./internal/e2e
 - **GitHub Actions** がプルリクエスト作成時に自動テストを実行
 - watchlist の E2E テストは `integration` テストと別の専用ジョブで実行する
 - ドキュメントのみの変更でもMarkdown内のローカルリンク切れを検証
-- API用・batch用のCDワークフローは、mainへのマージ（コード変更を含むpush）で自動起動する。
-  ドキュメントのみの変更（`**.md` / `docs/**` / `LICENSE`）では起動しない
-- 手動実行（`workflow_dispatch`）も引き続き可能で、新規環境構築時や初回リソース作成時に使用する
-- 自動起動したCDワークフローがGitHub Actions上でDockerイメージをビルドし、**Artifact Registry** に保存
+- 本番環境の廃止に伴い、API用・batch用のCDワークフローはmainへのpushでは自動起動しない。
+  手動実行（`workflow_dispatch`）のみ受け付け、実行にはデプロイ先のGCPリソースが必要
+- CDワークフローがGitHub Actions上でDockerイメージをビルドし、**Artifact Registry** に保存
 - **Workload Identity Federation** を使用してGitHubからGCPへ安全にデプロイ
 - Cloud RunサービスとJobs、環境変数、Secret参照、ネットワーク、ランタイムSAは **stock-infraのTerraform** が管理
 - backendのCDはcommit SHA付きイメージのpushと、既存Cloud Runリソースのイメージ更新・traffic切替だけを担当
-- API用CD（`cd-api.yaml`）は、前段で `cd-migrate.yaml` を呼び出し、`migrate up` が成功した場合のみAPIイメージを更新。
-  push起動時は `db/migrations/` に変更がある場合だけmigrateを実行し、変更がなければスキップしてそのままAPIをデプロイする
+- API用CD（`cd-api.yaml`）は、前段で `cd-migrate.yaml` を呼び出し、`migrate up` が成功した場合のみAPIイメージを更新
 - migrateのサブコマンドはJob定義を書き換えず、実行時の `--args` overrideとして渡す
 - migrate用CDは固定のconcurrency groupでAPI用CDからの呼び出しと単独手動実行を直列化し、
   実行中のmigrationは自動キャンセルしない。Jobのイメージ更新から実行完了までを排他する
   - `queue: max`で待機中の実行を後続で置き換えず、最大100件まで保持する。
     キュー上限超過・手動キャンセル時は、実行履歴とDBの状態を確認し、必要な実行だけを再実行する。
     順序はグループで待機を開始した順であり、dispatch順を保証しないため、`up`/`down`等の順序が必要な操作は完了を待って次を起動する
-- batch用CD（`cd-batch.yaml`）は単一のCloud Run Job `batch` を更新し、`execute=true` の場合だけ選択した `job_id`（`candles` / `logo` / `auth-session-cleanup`）を実行時の `--args` overrideとして渡す。
-  push起動時は常にイメージ更新のみを行い、バッチの実行は行わない
+- batch用CD（`cd-batch.yaml`）は単一のCloud Run Job `batch` を更新し、`execute=true` の場合だけ選択した `job_id`（`candles` / `logo` / `auth-session-cleanup`）を実行時の `--args` overrideとして渡す
 
 各batchプロセスは処理開始前にPostgreSQLのセッションレベルadvisory lockを`job_id`単位で取得する。
 Schedulerの再試行や手動実行が重なった場合、同じ`job_id`の後続Executionは処理本体を実行せず、

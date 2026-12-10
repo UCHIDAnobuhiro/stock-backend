@@ -1,12 +1,7 @@
 name: CD to Cloud Run (API image)
 
+# 本番環境廃止に伴い push での自動デプロイを停止し、手動実行のみ受け付ける。
 on:
-    push:
-        branches: [main]
-        paths-ignore:
-            - "**.md"
-            - "docs/**"
-            - "LICENSE"
     workflow_dispatch:
         inputs:
             publish_only:
@@ -30,42 +25,7 @@ env:
     BUILD_CONTEXT: .
 
 jobs:
-    detect-migration-change:
-        runs-on: ubuntu-latest
-        if: github.event_name == 'push'
-        outputs:
-            changed: ${{ steps.check.outputs.changed }}
-        steps:
-            - name: Checkout code
-              uses: actions/checkout@v7
-              with:
-                  fetch-depth: 0
-
-            - name: Check if db/migrations changed
-              id: check
-              shell: bash
-              env:
-                  BEFORE_SHA: ${{ github.event.before }}
-                  AFTER_SHA: ${{ github.sha }}
-              run: |
-                  set -euo pipefail
-                  if git rev-parse --verify "${BEFORE_SHA}^{commit}" >/dev/null 2>&1; then
-                      CHANGED_FILES="$(git diff --name-only "${BEFORE_SHA}" "${AFTER_SHA}")"
-                  else
-                      # force-push直後等でbeforeが取得できない場合は安全側でmigrateを実行する
-                      CHANGED_FILES="db/migrations/"
-                  fi
-                  echo "Changed files:"
-                  echo "${CHANGED_FILES}"
-                  if echo "${CHANGED_FILES}" | grep -q '^db/migrations/'; then
-                      echo "changed=true" >> "$GITHUB_OUTPUT"
-                  else
-                      echo "changed=false" >> "$GITHUB_OUTPUT"
-                  fi
-
     migrate:
-        needs: detect-migration-change
-        if: ${{ always() && (github.event_name != 'push' || needs.detect-migration-change.outputs.changed == 'true') }}
         uses: ./.github/workflows/cd-migrate.yaml
         secrets: inherit
         with:
@@ -73,8 +33,7 @@ jobs:
             publish_only: ${{ inputs.publish_only || false }}
 
     deploy-api:
-        needs: [detect-migration-change, migrate]
-        if: ${{ always() && !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled') }}
+        needs: migrate
         runs-on: ubuntu-latest
         env:
             REGISTRY: asia-northeast1-docker.pkg.dev/${{ secrets.GCP_PROJECT_ID }}/stock-registry
