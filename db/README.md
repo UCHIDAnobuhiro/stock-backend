@@ -72,6 +72,9 @@ go tool goose down
 
 ## 本番・ステージング環境での適用
 
+本番環境は廃止済みのため、CDワークフローは手動実行（`workflow_dispatch`）時のみ動作します。
+以下は Cloud Run 環境を再構築した場合の手順です。
+
 `docker/Dockerfile.migrate` でビルドした `migrate` バイナリは Cloud Run Job（`migrate`）として
 デプロイされています。`.github/workflows/cd-api.yaml`（`workflow_dispatch`）を実行すると、APIの
 デプロイ本体に進む前に `.github/workflows/cd-migrate.yaml` が自動的に呼び出され、`migrate up` を

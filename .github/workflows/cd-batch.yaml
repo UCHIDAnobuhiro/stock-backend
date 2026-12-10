@@ -1,12 +1,7 @@
 name: CD to Cloud Run Job (Batch image and optional execute)
 
+# 本番環境廃止に伴い push での自動デプロイを停止し、手動実行のみ受け付ける。
 on:
-    push:
-        branches: [main]
-        paths-ignore:
-            - "**.md"
-            - "docs/**"
-            - "LICENSE"
     workflow_dispatch:
         inputs:
             publish_only:
